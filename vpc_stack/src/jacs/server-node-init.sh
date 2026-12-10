@@ -11,7 +11,14 @@ dataBucketNames=("$@")
 
 # Install dependencies
 yum update -y --security
-amazon-linux-extras install -y epel
+# EPEL 7 was retired from the live mirrors; use the archive (only needed for s3fs-fuse)
+cat > /etc/yum.repos.d/epel-archive.repo <<'EOF'
+[epel-archive]
+name=EPEL 7 (archive)
+baseurl=https://archives.fedoraproject.org/pub/archive/epel/7/$basearch/
+enabled=1
+gpgcheck=0
+EOF
 yum install -y docker git fuse-devel s3fs-fuse python3-pip
 
 pip3 install rotate-backups
