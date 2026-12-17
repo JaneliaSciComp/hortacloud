@@ -1,6 +1,12 @@
 $ServerIP = $args[0]
 Write-Output "Use $ServerIP"
 
+# Git ref of JaneliaSciComp/workstation used to fetch the jpackage launcher source.
+# It must match the version served by the site (Horta.zip). Change the default to
+# master once the jpackage packaging is merged there.
+$WorkstationRef = if ($args.Count -gt 1) { $args[1] } else { "upgrade-jdk" }
+Write-Output "Use workstation ref $WorkstationRef"
+
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
 add-type @"
@@ -36,7 +42,6 @@ $TmpDir = "$env:HOMEPATH\Downloads"
 
 $ProgressPreference = "SilentlyContinue"
 $AppFolderName = "Horta"
-$AppExeName = "horta"
 $AppIconName = "horta48"
 
 Write-Output "Download certificate"
@@ -49,14 +54,24 @@ Write-Output "Install certificate"
 sudo $env:JAVA_HOME\bin\keytool.exe -import `
     -noprompt `
     -alias mouse1selfcert -file $TmpDir\cert.crt `
-    -keystore "$env:JAVA_HOME\jre\lib\security\cacerts" `
+    -keystore "$env:JAVA_HOME\lib\security\cacerts" `
     -keypass changeit -storepass changeit
 
-Write-Output "Download workstation installer"
-$wsInstallerRes = Invoke-WebRequest `
-   -Uri https://$ServerIP/files/$AppFolderName-windows.exe `
-   -OutFile $TmpDir\jws-installer.exe
-Write-Output "Downloaded installer: $wsInstallerRes"
+# The site serves the NetBeans application layout (Horta.zip). The Windows
+# application image is created below with jpackage, because jpackage can only
+# build for the OS it runs on.
+Write-Output "Download workstation application layout"
+Invoke-WebRequest `
+   -Uri https://$ServerIP/files/$AppFolderName.zip `
+   -OutFile $TmpDir\$AppFolderName.zip
+Write-Output "Downloaded $TmpDir\$AppFolderName.zip"
+
+Write-Output "Download jpackage launcher source ($WorkstationRef)"
+$LauncherClass = "org.janelia.workstation.application.NetBeansJPackageLauncher"
+$LauncherSrcFile = "$TmpDir\NetBeansJPackageLauncher.java"
+Invoke-WebRequest `
+   -Uri "https://raw.githubusercontent.com/JaneliaSciComp/workstation/$WorkstationRef/modules/application_horta/src/main/java/org/janelia/workstation/application/NetBeansJPackageLauncher.java" `
+   -OutFile $LauncherSrcFile
 
 Write-Output "Download application icon"
 $wsIconRes = Invoke-WebRequest `
@@ -83,43 +98,89 @@ $vsRedistInstallerRes = Invoke-WebRequest `
 Write-Output "Install VS redist package"
 Start-Process -Wait -FilePath "$TmpDir\$vc2010RedistPackage" -ArgumentList $vc2010RedistInstallFlags
 
-# Generate the installer state for the silent install
-$InstallerStateContent = @"
-<state xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" 
-       xsi:noNamespaceSchemaLocation="state-file.xsd">
-    <components>
-        <product platform="generic" status="to-be-installed" uid="workstation" version="1.0.0.0.0">
-            <properties>
-                <property name="installation.location">`$N{install}/Horta</property>
-                <property name="create.desktop.shortcut">true</property>
-                <property name="desktop.shortcut.location">all.users</property>
-                <property name="installation.location.windows">C:\apps\$AppFolderName</property>
-                <property name="create.start.menu.shortcut">false</property>
-                <property name="installation.location.macosx">`$N{install}/$AppFolderName.app</property>
-            </properties>
-        </product>
-    </components>
-</state>
-"@
+# -------------------------------
+# Build the Windows application image with jpackage
+# -------------------------------
+$AppsDir = "C:\apps"
+$AppVersion = "10.0"
+$MaxHeap = "-Xmx40960m"
+New-Item -Path $AppsDir -ItemType Directory -Force | Out-Null
+$WSInstallDir = "$AppsDir\$AppFolderName"
 
-$InstallerStateName = "$TmpDir\jws-installer.xml"
-if(!(Get-Item -Path $InstallerStateName -ErrorAction Ignore))
-{
-    New-Item $InstallerStateName
+$BuildDir = "$TmpDir\horta-build"
+if (Test-Path $BuildDir) { Remove-Item $BuildDir -Recurse -Force }
+New-Item -Path "$BuildDir\classes", "$BuildDir\input", "$BuildDir\payload" -ItemType Directory -Force | Out-Null
+
+Write-Output "Unpack application layout"
+Expand-Archive -LiteralPath "$TmpDir\$AppFolderName.zip" -DestinationPath "$BuildDir\payload" -Force
+$PayloadDir = Get-ChildItem "$BuildDir\payload" -Directory | Select-Object -First 1
+if (-not $PayloadDir -or -not (Test-Path "$($PayloadDir.FullName)\platform")) {
+    throw "Unexpected $AppFolderName.zip layout: no platform folder under $BuildDir\payload"
 }
-Set-Content $InstallerStateName "$InstallerStateContent"
 
-# Run the installer
-Start-Process -Wait -FilePath $TmpDir\jws-installer.exe -ArgumentList "--silent --state $InstallerStateName"
+Write-Output "Compile launcher"
+& "$env:JAVA_HOME\bin\javac.exe" -d "$BuildDir\classes" $LauncherSrcFile
+if ($LASTEXITCODE -ne 0) { throw "javac failed for the launcher" }
+& "$env:JAVA_HOME\bin\jar.exe" --create --file "$BuildDir\input\horta-launcher.jar" -C "$BuildDir\classes" .
+if ($LASTEXITCODE -ne 0) { throw "jar failed for the launcher" }
 
-$WSInstallDir = "C:\apps\$AppFolderName"
+# Same JVM options as the jpackage configuration in modules/application_horta/pom.xml
+$JavaOptions = @(
+    "-Dworkstation.brandingToken=$($PayloadDir.Name)",
+    "-Dworkstation.clusterName=$AppFolderName",
+    "-Dbranding.token=$($PayloadDir.Name)",
+    "-Dapple.awt.brushMetalLook=false",
+    "-XX:+UseParallelGC",
+    "-Dhttp.maxConnections=20",
+    "-Xms1024m",
+    $MaxHeap,
+    "-Dnetbeans.exception.alert.min.level=2000",
+    "-Dnetbeans.exception.report.min.level=3000",
+    "-Dplugin.manager.check.interval=10",
+    "-Dplugin.manager.check.new.plugins=true",
+    "-Dplugin.manager.check.updates=true",
+    "--add-exports=java.desktop/sun.swing=ALL-UNNAMED",
+    "--add-opens=java.base/java.lang=ALL-UNNAMED",
+    "--add-opens=java.base/java.lang.reflect=ALL-UNNAMED",
+    "--add-opens=java.base/java.net=ALL-UNNAMED",
+    "--add-opens=java.base/java.nio=ALL-UNNAMED",
+    "--add-opens=java.base/java.util=ALL-UNNAMED",
+    "--add-opens=java.base/java.security=ALL-UNNAMED",
+    "--add-opens=java.desktop/javax.swing=ALL-UNNAMED",
+    "--add-opens=java.desktop/javax.swing.plaf.basic=ALL-UNNAMED",
+    "--add-opens=java.desktop/java.awt=ALL-UNNAMED",
+    "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
+    "--add-opens=java.prefs/java.util.prefs=ALL-UNNAMED"
+)
 
-# Copy the icon
-Copy-Item $TmpDir\jws-icon.png "C:\apps" -Force
+# The JDK is used as the runtime image, so the certificate imported above is part of the app.
+$JPackageArgs = @(
+    "--type", "app-image",
+    "--name", $AppFolderName,
+    "--app-version", $AppVersion,
+    "--vendor", "Howard Hughes Medical Institute",
+    "--dest", $AppsDir,
+    "--input", "$BuildDir\input",
+    "--main-jar", "horta-launcher.jar",
+    "--main-class", $LauncherClass,
+    "--runtime-image", $env:JAVA_HOME,
+    "--app-content", $PayloadDir.FullName
+)
+foreach ($opt in $JavaOptions) { $JPackageArgs += @("--java-options", $opt) }
+
+if (Test-Path $WSInstallDir) { Remove-Item $WSInstallDir -Recurse -Force }
+Write-Output "Run jpackage"
+& "$env:JAVA_HOME\bin\jpackage.exe" @JPackageArgs
+if ($LASTEXITCODE -ne 0) { throw "jpackage failed (exit code $LASTEXITCODE)" }
+if (-not (Test-Path "$WSInstallDir\$AppFolderName.exe")) { throw "jpackage did not create $WSInstallDir\$AppFolderName.exe" }
+Write-Output "Created $WSInstallDir\$AppFolderName.exe"
+
+# Copy the icon (used by createappimage.ps1)
+Copy-Item $TmpDir\jws-icon.png $AppsDir -Force
 
 # Unzip blosc
-New-Item -Path "C:\apps" -Name "blosc" -ItemType "directory"
-Expand-Archive -LiteralPath "$TmpDir\blosc.zip" -DestinationPath "C:\apps\blosc"
+New-Item -Path "C:\apps" -Name "blosc" -ItemType "directory" -Force | Out-Null
+Expand-Archive -LiteralPath "$TmpDir\blosc.zip" -DestinationPath "C:\apps\blosc" -Force
 # Add blosc dlls location to the path
 $env:Path += [IO.Path]::PathSeparator + "C:\apps\blosc"
 
@@ -133,7 +194,6 @@ Start-Process -WindowStyle Hidden -FilePath "powershell.exe" -ArgumentList '-NoP
 # Set API Gateway
 `$ApiGateway = "$ServerIP"
 `$WSInstallDir = "$WSInstallDir"
-`$JavaDir = `$env:JAVA_HOME
 
 # get the appstream user
 `$UserName = `$env:AppStream_UserName
@@ -143,19 +203,20 @@ Write-Debug "AppUser: `$UserName, WindowsUser: `$WindowsUserName"
 
 `$DataDir = "C:\Users\`$WindowsUserName"
 
-`$WSArgs = "--jdkhome `$JavaDir "
-`$WSArgs += "-J``"-Dapi.gateway=https://`$ApiGateway``" "
+# The jpackage launcher does not take NetBeans -J options, so pass system properties to the JVM
+`$JavaOpts = @("-Dapi.gateway=https://`$ApiGateway")
 if (!`$UserName) {
     `$UserDir = `$DataDir
-    `$WSArgs += "-J``"-Duser.home=`$UserDir``" "
+    `$JavaOpts += "-Duser.home=`$UserDir"
 } else {
     `$UserDir = "`$DataDir\`$UserName"
-    `$WSArgs += "-J``"-Duser.home=`$UserDir``" "
-    `$WSArgs += "-J``"-Dconsole.serverLogin=`$UserName``" "
-    `$WSArgs += "-J``"-Dconsole.rememberPassword=true``" "
-    `$WSArgs += "-J``"-DSessionMgr.ShowReleaseNotes=false``" "
-    `$WSArgs += "-J``"-DLogin.Disabled=true``" "
+    `$JavaOpts += "-Duser.home=`$UserDir"
+    `$JavaOpts += "-Dconsole.serverLogin=`$UserName"
+    `$JavaOpts += "-Dconsole.rememberPassword=true"
+    `$JavaOpts += "-DSessionMgr.ShowReleaseNotes=false"
+    `$JavaOpts += "-DLogin.Disabled=true"
 }
+`$env:JAVA_TOOL_OPTIONS = (`$JavaOpts | ForEach-Object { '"' + `$_ + '"' }) -join " "
 
 Write-Output "UserDir: `$UserDir"
 
@@ -166,7 +227,7 @@ if (!(Get-Item -Path `$UserDir -ErrorAction Ignore)) {
 # Add blosc dlls location to the path
 `$env:Path += [IO.Path]::PathSeparator + `"C:\apps\blosc`"
 
-Start-Process -Wait -FilePath $WSInstallDir\bin\$AppExeName -ArgumentList `$WSArgs
+Start-Process -Wait -FilePath "$WSInstallDir\$AppFolderName.exe"
 "@
 
 $RunScriptName = "C:\apps\runJaneliaWorkstation.ps1"
